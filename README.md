@@ -17,14 +17,14 @@ pythonw ticket.py
 ## Use it
 
 - **Add a todo:** type on the yellow order pad and press Enter.
-- **Finish a todo:** click its ticket, or drag it until it comes loose and let go. Let go too early and it springs back.
-- **Edit a todo:** right-click its ticket and choose Edit. Press Enter or click elsewhere to keep the change, or Esc to drop it. The words you changed are scratched out, the new ones are written in, and the scratched part fades away.
+- **Finish a todo:** drag its ticket until it tears off, then let go. It falls into the bin. If you let go too early, it hangs there half torn. Grab it again to finish the job, or leave it and it mends itself after 5 seconds.
+- **Edit a todo:** click its ticket. Press Enter or click elsewhere to keep the change, or Esc to drop it. The words you changed are scratched out, the new ones are written in, and the scratched part fades away.
 - **Open the bin:** press F9, or click the button on the order pad. From there you can hang a ticket back up, or empty the bin for good.
 - **Fold the row away:** click the rail or the open count, or press Esc. Do the same to unfold it.
 - **Move the row:** drag the rail or the order pad left or right.
 - **Quit:** right-click it and choose Quit.
 
-With the keyboard, press Tab until you reach the tickets, pick one with the Left and Right arrows, and press Space to finish it or F2 to edit it.
+With the keyboard, press Tab until you reach the tickets, pick one with the Left and Right arrows, and press Space to edit it or Delete to finish it.
 
 ## Change it
 
@@ -32,7 +32,8 @@ These settings are near the top of `ticket.py`. Restart the app after changing o
 
 - `VOLUME`: how loud the sounds are, from 0 (silent) to 1.
 - `SCRAP_LIFE`: how many seconds the torn scrap stays on the rail.
-- `RIP`: how many pixels you must pull a ticket before it comes off.
+- `GIVE, RIP`: how many pixels you must pull before a ticket starts to tear, and before it comes off.
+- `HEAL_WAIT, MEND`: how many seconds a half-torn ticket waits before it mends, and how long mending takes.
 
 ## Your todos
 

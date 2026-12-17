@@ -1,6 +1,6 @@
 """Order Ticket: todos hang in a row from a slack rail at the top of the screen, one ticket each.
 
-Click a ticket or pull it off to finish it, right-click it to edit it. F9 opens the bin, to get one back.
+Click a ticket to edit it, and drag it off the rail to finish it. F9 opens the bin, to get one back.
 Run with pythonw to hide the console. `python ticket.py --check` runs the self-check.
 """
 import cmath
@@ -23,12 +23,13 @@ from types import SimpleNamespace
 
 FILE = Path(__file__).with_name("todos.json")
 PAPER, PAD_PAPER, EDGE, INK, FADED, RED = "#fdf6e3", "#ffe9a8", "#d8cfb8", "#2b2b2b", "#6f6a5e", "#b3261e"
-STEEL, DARK, SHINE = "#9aa0a6", "#4a4e52", "#e8eaed"
+STEEL, DARK, SHINE, GOLD = "#9aa0a6", "#4a4e52", "#e8eaed", "#e0a100"
 CLEAR = "#ff00fe"  # Windows makes this colour see-through and click-through
 FONT, SMALL = ("Consolas", 11), ("Consolas", 9)
 PAD, STUB, TICKET, GAP, MARGIN = 170, 90, 140, 6, 10
 TEXT_TOP = 35  # where a ticket's text starts, below its time stamp
-RIP = 70  # pixels a ticket must be pulled before it comes off
+GIVE, RIP = 20, 120  # pixels of pull at which a ticket starts to tear, and at which it comes off
+HEAL_WAIT, MEND = 5, 0.7  # seconds a half-torn ticket is left alone, and then takes to mend
 STRIP = 320  # width of the window a loose ticket falls in
 BIN_WIDTH, BIN_HEIGHT = 190, 100
 FRAME = 15  # milliseconds
@@ -84,15 +85,20 @@ def clamp(part):
     return max(0, min(1, part))
 
 
+def smooth(part):
+    part = clamp(part)
+    return part * part * (3 - 2 * part)
+
+
 def blend(colour, other, part):
     """Mix two #rrggbb colours; part 0 is all `colour`, part 1 is all `other`."""
     pairs = ((int(colour[i:i + 2], 16), int(other[i:i + 2], 16)) for i in (1, 3, 5))
     return "#" + "".join(f"{round(a + (b - a) * part):02x}" for a, b in pairs)
 
 
-def rip_sound():
+def rip_sound(seconds):
     """Paper tearing: a run of tiny noise bursts, like fibres snapping, that speeds up and dies away."""
-    samples, total = [], int(RATE * 0.34)
+    samples, total = [], int(RATE * seconds)
     rough = soft = low = snap = wait = 0
     for i in range(total):
         part = i / total
@@ -149,6 +155,19 @@ def scratch_sound():
     return samples
 
 
+def chime_sound():
+    """Something mending by magic: four soft notes going up."""
+    samples = []
+    for i in range(int(RATE * 0.9)):
+        level = 0
+        for n, pitch in enumerate((1047, 1319, 1568, 2093)):
+            t = i / RATE - 0.08 * n
+            if t >= 0:
+                level += math.sin(math.tau * pitch * t) * math.exp(-7 * t) * min(1, t * 200)
+        samples.append(level)
+    return samples
+
+
 def save_sound(name, samples):
     """Windows only plays a sound in the background from a file, so each one goes in the temp folder."""
     path = Path(tempfile.gettempdir(), f"order-ticket-{name}.wav")
@@ -174,13 +193,13 @@ def overlay(window):
     return window
 
 
-def tear_line():
-    """How far below the rail a tear runs, every 5 pixels across a ticket: ragged, and deepest at one corner.
+def tear_line(from_left):
+    """How far below the rail a tear runs, every 5 pixels across a ticket: ragged, and deepest where it starts.
 
     It has to stay above the time stamp, or the stamp would hang in the air.
     """
     line = [random.uniform(8, 17) + 2 * max(0, 5 - i) for i in range(TICKET // 5 + 1)]
-    return random.choice((line, line[::-1]))
+    return line if from_left else line[::-1]
 
 
 def draw_paper(canvas, centre, width, height, colour, top, angle=0, outline=EDGE):
@@ -226,6 +245,7 @@ class LooseTicket:
 
     def __init__(self, root, slip, x, y, landing):
         self.slip, self.landing = slip, landing
+        self.lean = -1 if slip.from_left else 1  # the side that tore first hangs lower
         self.window = overlay(tk.Toplevel(root))
         self.floor = root.winfo_screenheight()
         self.canvas = tk.Canvas(self.window, width=STRIP, height=self.floor, bg=CLEAR, highlightthickness=0)
@@ -235,7 +255,7 @@ class LooseTicket:
     def move(self, x, y):
         self.y = y
         self.window.geometry(f"+{int(x - STRIP / 2)}+0")
-        self.paint(0, y, 6, self.floor + 12)
+        self.paint(0, y, 6 * self.lean, self.floor + 12)
 
     def paint(self, sway, y, angle, rim):
         self.canvas.delete("paint")
@@ -262,15 +282,11 @@ class LooseTicket:
             self.window.destroy()
             return
 
-        def smooth(p):
-            p = clamp(p)
-            return p * p * (3 - 2 * p)
-
         up = smooth(t / 0.35) - smooth((landed - 0.4) / 0.35)
         thud = 8 * math.exp(-9 * landed) * math.sin(35 * landed)
         calm = max(0, 1 - part)  # the swaying dies out so the ticket goes in straight
-        self.paint(45 * calm * math.sin(6 * t), self.y + self.distance * part**2 if part < 1 else None,
-                   20 * calm * math.sin(6 * t + 0.3), self.floor + 12 - (BIN_HEIGHT + 12) * up + thud)
+        self.paint(45 * self.lean * calm * math.sin(6 * t), self.y + self.distance * part**2 if part < 1 else None,
+                   20 * self.lean * calm * math.sin(6 * t + 0.3), self.floor + 12 - (BIN_HEIGHT + 12) * up + thud)
         self.window.after(FRAME, self.fall)
 
 
@@ -281,8 +297,9 @@ class Rail:
         self.slips, self.hot, self.held, self.loose, self.pressed = [], None, None, None, False
         self.dent, self.dent_x, self.pluck, self.plucked, self.frame = 0, 1, 0, 0, None
         self.left, self.length, self.bin_window = self.x, STUB, None
-        self.rip, self.landing = save_sound("rip", rip_sound()), save_sound("landing", landing_sound())
+        self.rip, self.landing = save_sound("rip", rip_sound(0.34)), save_sound("landing", landing_sound())
         self.clip, self.scratch = save_sound("clip", clip_sound()), save_sound("scratch", scratch_sound())
+        self.nick, self.chime = save_sound("nick", rip_sound(0.12)), save_sound("chime", chime_sound())
         self.editing = None
 
         root = self.root = overlay(tk.Tk())
@@ -307,17 +324,17 @@ class Rail:
         root.bind("<Button-1>", lambda e: e.widget.focus_force())
         self.entry.bind("<Return>", self.add)
         board.bind("<ButtonPress-1>", self.press)
-        # the second click would land on whatever is behind the torn ticket: its neighbour, or the rail
-        board.bind("<Double-ButtonPress-1>", lambda e: None)
+        # the first click opened the text box, and the second one must not close it again
+        board.bind("<Double-ButtonPress-1>", lambda e: "break")
         board.bind("<B1-Motion>", self.drag)
         board.bind("<ButtonRelease-1>", self.release)
         board.bind("<Motion>", self.hover)
         board.bind("<Leave>", self.hover)
         board.bind("<Left>", lambda e: self.step(-1))
         board.bind("<Right>", lambda e: self.step(1))
-        board.bind("<F2>", lambda e: self.hot and self.edit(self.hot))
-        for key in ("<space>", "<Return>", "<Delete>"):
-            board.bind(key, lambda e: self.hot and self.tear(self.hot).drop())
+        for key in ("<space>", "<Return>", "<F2>"):
+            board.bind(key, lambda e: self.hot and self.edit(self.hot))
+        board.bind("<Delete>", lambda e: self.hot and self.tear(self.hot).drop())
 
         for todo in state["todos"]:
             self.hang(todo)
@@ -336,11 +353,12 @@ class Rail:
 
     def hang(self, todo):
         tall = self.measure(todo["text"])
-        self.slips.append(SimpleNamespace(todo=todo, height=tall, tall=tall, x=self.length, tear=None, edit=None))
+        self.slips.append(SimpleNamespace(todo=todo, height=tall, tall=tall, x=self.length, edit=None,
+                                          tear=None, torn_at=None, from_left=True, rip=0, heal_at=None, mend=0))
 
     def open_slips(self):
         """The tickets still hanging, without the scraps that torn ones left behind."""
-        return [slip for slip in self.slips if not slip.tear]
+        return [slip for slip in self.slips if not slip.torn_at]
 
     def homes(self):
         """Where each ticket belongs along the rail. A full rail overlaps them; hovering brings one to the front."""
@@ -358,7 +376,7 @@ class Rail:
 
     def settle(self):
         self.place(self.x)
-        self.board.config(height=max([360] + [slip.tall + 80 for slip in self.slips]))
+        self.board.config(height=max([360] + [slip.tall + 110 for slip in self.slips]))
         self.board.itemconfig("form", state="hidden" if self.folded else "normal")
         self.bin_button.config(text=f"F9: BIN ({len(self.trash)})")
         if self.bin_window:
@@ -382,14 +400,42 @@ class Rail:
         middle = self.rail_y(x + width / 2)
         return [self.rail_y(x) - middle, 0, self.rail_y(x + width) - middle]
 
-    def draw_scrap(self, slip):
-        """What a torn ticket left under the rail. It crumbles: each bit shrinks away in its own time."""
+    def crumbling(self, slip):
+        """What is left of a torn ticket's scrap: each bit shrinks away in its own time."""
         age = (time.perf_counter() - slip.torn_at) / SCRAP_LIFE
-        along = [slip.x + 5 * i for i in range(len(slip.tear))]
-        left_over = [depth * clamp(1 - (age - start) / 0.4) for depth, start in zip(slip.tear, slip.crumble)]
-        shape = [(self.left + x, self.rail_y(x) + depth) for x, depth in zip(along, left_over)]
+        return [depth * clamp(1 - (age - start) / 0.4) for depth, start in zip(slip.tear, slip.crumble)]
+
+    def draw_scrap(self, slip, depths):
+        along = [slip.x + 5 * i for i in range(len(depths))]
+        shape = [(self.left + x, self.rail_y(x) + depth) for x, depth in zip(along, depths)]
         shape += [(self.left + x, self.rail_y(x)) for x in reversed(along)]
         self.board.create_polygon(shape, fill=PAPER, outline=EDGE, tags="paint")
+
+    def half_torn(self, slip, centre):
+        """A ticket that hangs by the part still attached: its centre, angle, top edge, and the scrap above the tear."""
+        gone = slip.rip * TICKET
+        hinge = gone if slip.from_left else TICKET - gone
+        angle = -22 * slip.rip if slip.from_left else 22 * slip.rip
+        slope, top = math.tan(math.radians(angle)), self.rail_y(slip.x + TICKET / 2)
+        edge, scrap = [], []
+        for i, depth in enumerate(slip.tear):
+            x = 5 * i
+            torn = x < hinge if slip.from_left else x > hinge
+            scrap.append(depth if torn else 0)
+            # where it still holds, the edge is cut so that it stays level with the rail as the ticket turns
+            edge.append(self.rail_y(slip.x + x) - top + (depth if torn else (hinge - x) * slope))
+        pivot = complex(self.left + slip.x + hinge, self.rail_y(slip.x + hinge))
+        return pivot + (centre - pivot) * cmath.rect(1, math.radians(angle)), angle, edge, scrap
+
+    def draw_sparkles(self, slip):
+        for i in range(5):
+            size = 8 * math.sin(math.pi * clamp(2 * slip.mend - 0.2 * i))
+            along = slip.x + 14 + 28 * i
+            x, y = self.left + along, self.rail_y(along) + (13 if i % 2 else 22)
+            if size > 1:
+                self.board.create_polygon([(x + math.sin(a * math.pi / 4) * size * (0.3 if a % 2 else 1),
+                                            y + math.cos(a * math.pi / 4) * size * (0.3 if a % 2 else 1)) for a in range(8)],
+                                          fill=GOLD, tags="paint")
 
     def set_words(self, words):
         """Place words line by line, the way the canvas wraps text. Returns the height they take up."""
@@ -426,17 +472,23 @@ class Rail:
         board, left = self.board, self.left
         board.delete("paint")
         if not self.folded:
-            front = self.editing or self.hot
-            for slip in sorted(self.slips, key=lambda s: s is front):
-                if slip.tear:
-                    self.draw_scrap(slip)
+            front = self.editing or self.held or self.hot
+            for slip in sorted(self.slips, key=lambda s: (s is front, s.rip > 0)):
+                if slip.torn_at:
+                    self.draw_scrap(slip, self.crumbling(slip))
                     continue
                 middle = slip.x + TICKET / 2
                 top = self.rail_y(middle)
                 busy = slip.edit or slip is self.editing
-                draw_ticket(board, complex(left + middle, top + slip.height / 2), slip.height,
-                            {**slip.todo, "text": ""} if busy else slip.todo,
-                            self.top_edge(slip.x, TICKET), outline=INK if slip is front else EDGE)
+                centre, angle, edge = complex(left + middle, top + slip.height / 2), 0, self.top_edge(slip.x, TICKET)
+                if slip.rip:
+                    centre, angle, edge, scrap = self.half_torn(slip, centre)
+                draw_ticket(board, centre, slip.height, {**slip.todo, "text": ""} if busy else slip.todo, edge, angle,
+                            outline=INK if slip is front else EDGE)
+                if slip.rip:
+                    self.draw_scrap(slip, scrap)
+                if slip.mend:
+                    self.draw_sparkles(slip)
                 if slip.edit:
                     self.draw_edit(slip.edit, left + slip.x + 8, top + TEXT_TOP)
                 elif busy:
@@ -479,14 +531,21 @@ class Rail:
             moving = True
             return now + (goal - now) * 0.22
 
-        self.slips = [s for s in self.slips if not s.tear or time.perf_counter() - s.torn_at < SCRAP_LIFE]
+        self.slips = [s for s in self.slips if not s.torn_at or time.perf_counter() - s.torn_at < SCRAP_LIFE]
         self.left, self.length = ease(self.left, self.x), ease(self.length, self.full_length())
         for slip, home in zip(self.slips, self.homes()):
             slip.x = ease(slip.x, home)
             if slip.edit and time.perf_counter() > slip.edit.ends:
                 slip.edit, slip.tall = None, self.measure(slip.todo["text"])
             slip.height = ease(slip.height, slip.tall)
-            moving = moving or bool(slip.edit)
+            if slip.heal_at and time.perf_counter() > slip.heal_at:
+                if not slip.mend:
+                    play(self.chime)
+                slip.mend = clamp((time.perf_counter() - slip.heal_at) / MEND)
+                slip.rip = slip.ripped * (1 - smooth(slip.mend))
+                if slip.mend == 1:
+                    self.make_whole(slip)
+            moving = moving or bool(slip.edit or slip.mend)
         if not self.held:
             t = time.perf_counter() - self.plucked
             swing = self.pluck * math.exp(-5 * t)
@@ -495,8 +554,8 @@ class Rail:
         self.draw()
         if moving:
             self.frame = self.root.after(FRAME, self.tick)
-        elif len(self.open_slips()) < len(self.slips):
-            self.frame = self.root.after(4 * FRAME, self.tick)  # crumbling is slow, so fewer frames will do
+        elif any(slip.torn_at or slip.heal_at for slip in self.slips):
+            self.frame = self.root.after(4 * FRAME, self.tick)  # crumbling and waiting to mend need fewer frames
         else:
             self.frame = None
 
@@ -514,11 +573,20 @@ class Rail:
             self.entry.delete(0, "end")
             self.clip_on({"text": text, "at": time.strftime("%d %b %H:%M").upper()})
 
+    def start_tear(self, slip, from_left):
+        slip.edit, slip.tall = None, self.measure(slip.todo["text"])
+        slip.height = slip.tall
+        slip.from_left, slip.tear = from_left, tear_line(from_left)
+
+    def make_whole(self, slip):
+        slip.tear, slip.rip, slip.heal_at, slip.mend = None, 0, None, 0
+
     def tear(self, slip):
         """Finish a todo: it is in the bin from here on, whatever the animation does."""
         middle = slip.x + TICKET / 2
-        slip.edit, slip.height = None, self.measure(slip.todo["text"])
-        slip.tear, slip.torn_at = tear_line(), time.perf_counter()
+        if not slip.tear:
+            self.start_tear(slip, random.random() < 0.5)
+        slip.torn_at = time.perf_counter()
         slip.crumble = [random.uniform(0.15, 0.6) for _ in slip.tear]
         loose = LooseTicket(self.root, slip, self.left + middle, self.rail_y(middle) + slip.height / 2,
                             self.landing)
@@ -535,6 +603,7 @@ class Rail:
             return
         self.finish_edit()
         self.editing, slip.edit = slip, None
+        self.make_whole(slip)
         box = self.editor = tk.Text(self.board, font=FONT, wrap="word", bg="white", fg=INK, bd=0, padx=1, pady=0,
                                     highlightthickness=1, highlightbackground=INK, highlightcolor=INK, undo=True)
         box.insert("1.0", slip.todo["text"])
@@ -607,8 +676,9 @@ class Rail:
     def fold(self, _event=None):
         self.finish_edit()
         self.folded = not self.folded
-        self.slips = self.open_slips()
+        self.slips, self.held = self.open_slips(), None
         for slip in self.slips:
+            self.make_whole(slip)
             slip.x = 0  # they slide out from behind the order pad
         self.changed()
         if not self.folded:
@@ -618,7 +688,7 @@ class Rail:
         if not self.folded:
             for slip in reversed(self.slips):  # later tickets lie on top
                 along = x - self.left - slip.x
-                if not slip.tear and 0 <= along <= TICKET and 6 < y - self.rail_y(slip.x + along) < slip.height:
+                if not slip.torn_at and 0 <= along <= TICKET and 6 < y - self.rail_y(slip.x + along) < slip.height:
                     return slip
         return None
 
@@ -637,11 +707,14 @@ class Rail:
             self.draw()
 
     def press(self, event):
-        if self.editing:  # this click only ends the edit
-            self.finish_edit()
+        edited, slip = self.editing, self.ticket_at(event.x, event.y)
+        self.finish_edit()
+        if edited and slip is edited:  # a click beside the text box only ends the edit
             return
         self.pressed, self.moved, self.grab = True, False, (event.x_root, event.y_root, self.x)
-        self.held = self.ticket_at(event.x, event.y)
+        self.held = slip
+        if slip:
+            slip.heal_at, slip.mend, self.ripped_before = None, 0, slip.rip
 
     def drag(self, event):
         if not self.pressed:
@@ -657,7 +730,16 @@ class Rail:
             self.loose, self.held = self.tear(self.held), None
             self.loose.move(event.x_root + self.grip[0], event.y_root + self.grip[1])
         elif self.held and self.moved:
-            self.dent, self.dent_x = pull * 0.35, self.held.x + TICKET / 2
+            slip = self.held
+            if pull > GIVE:
+                if not slip.tear:
+                    self.start_tear(slip, self.grab[0] < self.left + slip.x + TICKET / 2)
+                # pulling on tears further from where it was, and letting up never closes it
+                rip = max(slip.rip, self.ripped_before + (1 - self.ripped_before) * (pull - GIVE) / (RIP - GIVE))
+                if int(rip * 5) > int(slip.rip * 5) or not slip.rip:
+                    play(self.nick)
+                slip.rip = rip
+            self.dent, self.dent_x = 20 * clamp(pull / 40) * (1 - slip.rip / 2), slip.x + TICKET / 2
             self.draw()
         elif self.moved:
             self.place(self.grab[2] + across)
@@ -672,9 +754,11 @@ class Rail:
         if loose:
             loose.drop()
         elif held and self.moved:
-            self.twang(self.dent, self.dent_x)  # let go too early, so it springs back
+            if held.rip:  # let go too early, so it hangs there until it mends
+                held.ripped, held.heal_at = held.rip, time.perf_counter() + HEAL_WAIT
+            self.twang(self.dent, self.dent_x)
         elif held:
-            self.tear(held).drop()
+            self.edit(held)
         elif self.moved:
             self.changed()
         elif event.y < self.rail_y(event.x - self.left) + 30:
@@ -769,6 +853,7 @@ def check():
 
         assert correct("Buy oat milk", "Buy soy milk") == [("kept", "Buy"), ("old", "oat"), ("new", "soy"), ("kept", "milk")]
         assert correct("Call home", "Call home today") == [("kept", "Call"), ("kept", "home"), ("new", "today")]
+        assert all(max(tear_line(side)[5:24]) <= 17 for side in (True, False)), "a tear must miss the time stamp"
         assert blend("#000000", "#ff8000", 0.5) == "#804000"
 
         for broken in ("{not json", "[]", '{"todos": ["no fields"], "x": 1, "folded": false}'):
