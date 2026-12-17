@@ -1,6 +1,6 @@
 """Order Ticket: todos hang in a row from a slack rail at the top of the screen, one ticket each.
 
-Click a ticket or pull it off to finish it. F9 opens the bin, to get one back.
+Click a ticket or pull it off to finish it, right-click it to edit it. F9 opens the bin, to get one back.
 Run with pythonw to hide the console. `python ticket.py --check` runs the self-check.
 """
 import cmath
@@ -16,8 +16,9 @@ import tkinter as tk
 import wave
 import winsound
 from array import array
+from difflib import SequenceMatcher
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import font, messagebox
 from types import SimpleNamespace
 
 FILE = Path(__file__).with_name("todos.json")
@@ -32,6 +33,7 @@ STRIP = 320  # width of the window a loose ticket falls in
 BIN_WIDTH, BIN_HEIGHT = 190, 100
 FRAME = 15  # milliseconds
 SCRAP_LIFE = 5  # seconds until the scrap a torn ticket leaves on the rail is gone
+SCRATCH, WRITE, LINGER, FADE = 0.55, 0.4, 2.2, 0.8  # seconds: an edit is scratched out, rewritten, left, then faded
 VOLUME = 0.35  # 0 is silent, 1 is as loud as it goes
 RATE = 44100  # sound samples per second
 
@@ -65,6 +67,27 @@ def save(path, state):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=1), "utf-8")
     tmp.replace(path)
+
+
+def correct(old, new):
+    """Compare two texts word by word: (kind, word) pairs, with new words right after the old ones they replace."""
+    old, new, words = old.split(), new.split(), []
+    for kind, a, b, c, d in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if kind == "equal":
+            words += [("kept", word) for word in old[a:b]]
+        else:
+            words += [("old", word) for word in old[a:b]] + [("new", word) for word in new[c:d]]
+    return words
+
+
+def clamp(part):
+    return max(0, min(1, part))
+
+
+def blend(colour, other, part):
+    """Mix two #rrggbb colours; part 0 is all `colour`, part 1 is all `other`."""
+    pairs = ((int(colour[i:i + 2], 16), int(other[i:i + 2], 16)) for i in (1, 3, 5))
+    return "#" + "".join(f"{round(a + (b - a) * part):02x}" for a, b in pairs)
 
 
 def rip_sound():
@@ -109,6 +132,20 @@ def clip_sound():
                 ring = sum(math.sin(math.tau * pitch * t) for pitch in (1250, 2130, 3470)) * math.exp(-55 * t)
                 level += loud * (0.3 * ring + random.uniform(-1, 1) * math.exp(-350 * t))
         samples.append(level)
+    return samples
+
+
+def scratch_sound():
+    """A pen scribbling on paper: a run of quick strokes, each one a swell of scratchy noise."""
+    samples, total = [], int(RATE * SCRATCH)
+    rough = soft = low = 0
+    for i in range(total):
+        part = i / total
+        rough += 0.5 * (random.uniform(-1, 1) - rough)
+        soft += 0.5 * (rough - soft)
+        low += 0.15 * (soft - low)
+        stroke = abs(math.sin(math.pi * 8 * part)) ** 0.7
+        samples.append((soft - low) * (0.08 + stroke) * min(1, part * 20, (1 - part) * 12))
     return samples
 
 
@@ -226,7 +263,7 @@ class LooseTicket:
             return
 
         def smooth(p):
-            p = max(0, min(1, p))
+            p = clamp(p)
             return p * p * (3 - 2 * p)
 
         up = smooth(t / 0.35) - smooth((landed - 0.4) / 0.35)
@@ -245,7 +282,8 @@ class Rail:
         self.dent, self.dent_x, self.pluck, self.plucked, self.frame = 0, 1, 0, 0, None
         self.left, self.length, self.bin_window = self.x, STUB, None
         self.rip, self.landing = save_sound("rip", rip_sound()), save_sound("landing", landing_sound())
-        self.clip = save_sound("clip", clip_sound())
+        self.clip, self.scratch = save_sound("clip", clip_sound()), save_sound("scratch", scratch_sound())
+        self.editing = None
 
         root = self.root = overlay(tk.Tk())
         root.title("Order Ticket")
@@ -253,6 +291,7 @@ class Rail:
         root.report_callback_exception = lambda kind, err, tb: messagebox.showerror("Order Ticket", f"{kind.__name__}: {err}")
         self.screen = root.winfo_screenwidth()
         root.geometry("+0+0")
+        self.font = font.Font(root=root, font=FONT)
         board = self.board = tk.Canvas(root, width=self.screen, bg=CLEAR, highlightthickness=0, takefocus=1)
         board.pack()
         self.entry = tk.Entry(board, bg="white", fg=INK, font=FONT, relief="solid", bd=1)
@@ -261,9 +300,8 @@ class Rail:
         board.create_window(0, 0, window=self.entry, width=PAD - 18, tags=("form", "entry"))
         board.create_window(0, 0, window=self.bin_button, width=PAD - 18, tags=("form", "bin"))
 
-        menu = tk.Menu(root, tearoff=0)
-        menu.add_command(label="Quit", command=root.destroy)
-        root.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+        self.menu = tk.Menu(root, tearoff=0)
+        root.bind("<Button-3>", self.show_menu)
         root.bind("<Escape>", self.fold)
         # borderless windows do not take keyboard focus on click by themselves
         root.bind("<Button-1>", lambda e: e.widget.focus_force())
@@ -277,6 +315,7 @@ class Rail:
         board.bind("<Leave>", self.hover)
         board.bind("<Left>", lambda e: self.step(-1))
         board.bind("<Right>", lambda e: self.step(1))
+        board.bind("<F2>", lambda e: self.hot and self.edit(self.hot))
         for key in ("<space>", "<Return>", "<Delete>"):
             board.bind(key, lambda e: self.hot and self.tear(self.hot).drop())
 
@@ -288,12 +327,16 @@ class Rail:
 
     # --- layout -------------------------------------------------------------------------------
 
+    def measure(self, text):
+        """How tall a ticket has to be for this text."""
+        item = self.board.create_text(0, 0, text=text, font=FONT, width=TICKET - 16, anchor="nw")
+        _, top, _, bottom = self.board.bbox(item)
+        self.board.delete(item)
+        return TEXT_TOP + bottom - top + 14
+
     def hang(self, todo):
-        text = self.board.create_text(0, 0, text=todo["text"], font=FONT, width=TICKET - 16, anchor="nw")
-        _, top, _, bottom = self.board.bbox(text)
-        self.board.delete(text)
-        self.slips.append(SimpleNamespace(todo=todo, height=TEXT_TOP + bottom - top + 14, x=self.length,
-                                          tear=None))
+        tall = self.measure(todo["text"])
+        self.slips.append(SimpleNamespace(todo=todo, height=tall, tall=tall, x=self.length, tear=None, edit=None))
 
     def open_slips(self):
         """The tickets still hanging, without the scraps that torn ones left behind."""
@@ -315,7 +358,7 @@ class Rail:
 
     def settle(self):
         self.place(self.x)
-        self.board.config(height=max([360] + [slip.height + 80 for slip in self.slips]))
+        self.board.config(height=max([360] + [slip.tall + 80 for slip in self.slips]))
         self.board.itemconfig("form", state="hidden" if self.folded else "normal")
         self.bin_button.config(text=f"F9: BIN ({len(self.trash)})")
         if self.bin_window:
@@ -330,7 +373,7 @@ class Rail:
 
     def rail_y(self, x):
         """Height of the rail at x: it sags in the middle, and dips further where a ticket is pulled."""
-        part = max(0, min(1, x / self.length))
+        part = clamp(x / self.length)
         peak = max(1, min(self.length - 1, self.dent_x)) / self.length
         near = part / peak if part < peak else (1 - part) / (1 - peak)
         return 13 + min(16, self.length * 0.016) * 4 * part * (1 - part) + self.dent * math.sin(math.pi / 2 * near)
@@ -343,22 +386,61 @@ class Rail:
         """What a torn ticket left under the rail. It crumbles: each bit shrinks away in its own time."""
         age = (time.perf_counter() - slip.torn_at) / SCRAP_LIFE
         along = [slip.x + 5 * i for i in range(len(slip.tear))]
-        left_over = [depth * max(0, min(1, 1 - (age - start) / 0.4)) for depth, start in zip(slip.tear, slip.crumble)]
+        left_over = [depth * clamp(1 - (age - start) / 0.4) for depth, start in zip(slip.tear, slip.crumble)]
         shape = [(self.left + x, self.rail_y(x) + depth) for x, depth in zip(along, left_over)]
         shape += [(self.left + x, self.rail_y(x)) for x in reversed(along)]
         self.board.create_polygon(shape, fill=PAPER, outline=EDGE, tags="paint")
+
+    def set_words(self, words):
+        """Place words line by line, the way the canvas wraps text. Returns the height they take up."""
+        x = y = 0
+        for word in words:
+            if x and x + word.width > TICKET - 16:
+                x, y = 0, y + self.font.metrics("linespace")
+            word.x, word.y = x, y
+            x += word.width + self.font.measure(" ")
+        return y + self.font.metrics("linespace")
+
+    def draw_edit(self, edit, x, y):
+        """An edited ticket: old words get scratched out, new ones written in, then the scratched part fades."""
+        t = time.perf_counter() - edit.began
+        written = clamp((t - SCRATCH) / WRITE)
+        gone = clamp((t - LINGER) / FADE)
+        words = [word for word in edit.words if word.kind != "new" or written]
+        self.set_words(words)
+        strokes = round(clamp(t / SCRATCH) * sum(len(word.scribble) for word in words))
+        letters = round(written * sum(len(word.text) for word in words if word.kind == "new"))
+        for word in words:
+            text, ink = word.text, INK
+            if word.kind == "new":
+                text, letters = text[:letters], max(0, letters - len(text))
+            elif word.kind == "old":
+                ink = blend(FADED, PAPER, gone)
+            self.board.create_text(x + word.x, y + word.y, text=text, fill=ink, font=FONT, anchor="nw", tags="paint")
+            scribble, strokes = word.scribble[:strokes], max(0, strokes - len(word.scribble))
+            if len(scribble) > 1:
+                self.board.create_line([(x + word.x + a, y + word.y + b) for a, b in scribble],
+                                       fill=blend(INK, PAPER, gone), width=2, tags="paint")
 
     def draw(self):
         board, left = self.board, self.left
         board.delete("paint")
         if not self.folded:
-            for slip in sorted(self.slips, key=lambda s: s is self.hot):
+            front = self.editing or self.hot
+            for slip in sorted(self.slips, key=lambda s: s is front):
                 if slip.tear:
                     self.draw_scrap(slip)
                     continue
                 middle = slip.x + TICKET / 2
-                draw_ticket(board, complex(left + middle, self.rail_y(middle) + slip.height / 2), slip.height, slip.todo,
-                            self.top_edge(slip.x, TICKET), outline=INK if slip is self.hot else EDGE)
+                top = self.rail_y(middle)
+                busy = slip.edit or slip is self.editing
+                draw_ticket(board, complex(left + middle, top + slip.height / 2), slip.height,
+                            {**slip.todo, "text": ""} if busy else slip.todo,
+                            self.top_edge(slip.x, TICKET), outline=INK if slip is front else EDGE)
+                if slip.edit:
+                    self.draw_edit(slip.edit, left + slip.x + 8, top + TEXT_TOP)
+                elif busy:
+                    board.coords("editor", left + slip.x + 7, top + TEXT_TOP - 1)
 
         width, height = (STUB, 40) if self.folded else (PAD, 108)
         x, y = left + width / 2, self.rail_y(width / 2)
@@ -401,6 +483,10 @@ class Rail:
         self.left, self.length = ease(self.left, self.x), ease(self.length, self.full_length())
         for slip, home in zip(self.slips, self.homes()):
             slip.x = ease(slip.x, home)
+            if slip.edit and time.perf_counter() > slip.edit.ends:
+                slip.edit, slip.tall = None, self.measure(slip.todo["text"])
+            slip.height = ease(slip.height, slip.tall)
+            moving = moving or bool(slip.edit)
         if not self.held:
             t = time.perf_counter() - self.plucked
             swing = self.pluck * math.exp(-5 * t)
@@ -431,6 +517,7 @@ class Rail:
     def tear(self, slip):
         """Finish a todo: it is in the bin from here on, whatever the animation does."""
         middle = slip.x + TICKET / 2
+        slip.edit, slip.height = None, self.measure(slip.todo["text"])
         slip.tear, slip.torn_at = tear_line(), time.perf_counter()
         slip.crumble = [random.uniform(0.15, 0.6) for _ in slip.tear]
         loose = LooseTicket(self.root, slip, self.left + middle, self.rail_y(middle) + slip.height / 2,
@@ -442,7 +529,83 @@ class Rail:
         self.twang(max(14, self.dent), middle)
         return loose
 
+    def edit(self, slip):
+        """Open a text box on the ticket. Enter or clicking elsewhere keeps the change, Esc drops it."""
+        if slip is self.editing:
+            return
+        self.finish_edit()
+        self.editing, slip.edit = slip, None
+        box = self.editor = tk.Text(self.board, font=FONT, wrap="word", bg="white", fg=INK, bd=0, padx=1, pady=0,
+                                    highlightthickness=1, highlightbackground=INK, highlightcolor=INK, undo=True)
+        box.insert("1.0", slip.todo["text"])
+        self.board.create_window(0, 0, window=box, anchor="nw", width=TICKET - 14, tags="editor")
+
+        def fit(_event=None):
+            slip.tall = self.measure(box.get("1.0", "end")) + 4
+            self.board.itemconfig("editor", height=slip.tall - TEXT_TOP - 12)
+            self.settle()
+
+        def close(keep):
+            self.finish_edit(keep)
+            self.board.focus_force()
+            return "break"  # or Enter would add a line, and Esc would fold the row
+
+        box.bind("<KeyRelease>", fit)
+        box.bind("<Return>", lambda e: close(True))
+        box.bind("<Escape>", lambda e: close(False))
+        box.bind("<FocusOut>", lambda e: self.finish_edit())
+        fit()
+        self.draw()
+        box.focus_force()
+
+    def finish_edit(self, keep=True):
+        slip, self.editing = self.editing, None
+        if not slip:
+            return
+        old, new = slip.todo["text"], " ".join(self.editor.get("1.0", "end").split())
+        self.board.delete("editor")
+        self.editor.destroy()
+        slip.tall = self.measure(old)
+        if keep and new and new != old:
+            slip.todo["text"] = new
+            self.show_correction(slip, old, new)
+        self.changed()
+
+    def show_correction(self, slip, old, new):
+        words, room, line = [], TICKET - 16, self.font.metrics("linespace")
+        for kind, text in correct(old, new):
+            while text:
+                cut = len(text)
+                while cut > 1 and self.font.measure(text[:cut]) > room:  # a word wider than the ticket is split
+                    cut -= 1
+                width = self.font.measure(text[:cut])
+                scribble = [(min(width, 3 * i) + random.uniform(-1, 1), line * (0.8 if i % 2 else 0.25) + random.uniform(-2, 2))
+                            for i in range(width // 3 + 2)] if kind == "old" else []
+                words.append(SimpleNamespace(kind=kind, text=text[:cut], width=width, scribble=scribble))
+                text = text[cut:]
+        now = time.perf_counter()
+        if any(word.kind == "old" for word in words):
+            slip.edit = SimpleNamespace(words=words, began=now, ends=now + LINGER + FADE)
+            play(self.scratch)
+        else:  # only added to, so there is nothing to scratch out
+            slip.edit = SimpleNamespace(words=words, began=now - SCRATCH, ends=now + WRITE)
+        # room for the old and the new words together, until the old ones are gone
+        slip.tall = max(slip.tall, TEXT_TOP + self.set_words(words) + 14, self.measure(new))
+
+    def show_menu(self, event):
+        slip = self.ticket_at(event.x_root, event.y_root)
+        self.menu.delete(0, "end")
+        if slip:
+            self.menu.add_command(label="Edit", command=lambda: self.edit(slip))
+        self.menu.add_command(label="Quit", command=self.quit)
+        self.menu.tk_popup(event.x_root, event.y_root)
+
+    def quit(self):
+        self.finish_edit()
+        self.root.destroy()
+
     def fold(self, _event=None):
+        self.finish_edit()
         self.folded = not self.folded
         self.slips = self.open_slips()
         for slip in self.slips:
@@ -474,6 +637,9 @@ class Rail:
             self.draw()
 
     def press(self, event):
+        if self.editing:  # this click only ends the edit
+            self.finish_edit()
+            return
         self.pressed, self.moved, self.grab = True, False, (event.x_root, event.y_root, self.x)
         self.held = self.ticket_at(event.x, event.y)
 
@@ -600,6 +766,10 @@ def check():
 
         save(path, {"todos": [{**naan, "done": False}, {**dal, "done": True}], "x": 40, "folded": True})
         assert load(path) == state, "a file from before the bin existed"
+
+        assert correct("Buy oat milk", "Buy soy milk") == [("kept", "Buy"), ("old", "oat"), ("new", "soy"), ("kept", "milk")]
+        assert correct("Call home", "Call home today") == [("kept", "Call"), ("kept", "home"), ("new", "today")]
+        assert blend("#000000", "#ff8000", 0.5) == "#804000"
 
         for broken in ("{not json", "[]", '{"todos": ["no fields"], "x": 1, "folded": false}'):
             path.write_text(broken, "utf-8")

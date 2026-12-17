@@ -18,12 +18,13 @@ pythonw ticket.py
 
 - **Add a todo:** type on the yellow order pad and press Enter.
 - **Finish a todo:** click its ticket, or drag it until it comes loose and let go. Let go too early and it springs back.
+- **Edit a todo:** right-click its ticket and choose Edit. Press Enter or click elsewhere to keep the change, or Esc to drop it. The words you changed are scratched out, the new ones are written in, and the scratched part fades away.
 - **Open the bin:** press F9, or click the button on the order pad. From there you can hang a ticket back up, or empty the bin for good.
 - **Fold the row away:** click the rail or the open count, or press Esc. Do the same to unfold it.
 - **Move the row:** drag the rail or the order pad left or right.
-- **Quit:** right-click it.
+- **Quit:** right-click it and choose Quit.
 
-With the keyboard, press Tab until you reach the tickets, pick one with the Left and Right arrows, and press Space to finish it.
+With the keyboard, press Tab until you reach the tickets, pick one with the Left and Right arrows, and press Space to finish it or F2 to edit it.
 
 ## Change it
 
@@ -51,4 +52,8 @@ Everything is saved in `todos.json`, next to `ticket.py`. Git ignores that file,
 python ticket.py --check
 ```
 
-This tests saving, loading, upgrading old files and recovering from a broken one. It prints `ok` if all is well. The window, animation and sounds have no automated tests.
+This tests saving, loading, upgrading old files, recovering from a broken one, and working out which words an edit changed. It prints `ok` if all is well. The window, animation and sounds have no automated tests.
+
+## License
+
+[MIT](LICENSE)
