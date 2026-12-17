@@ -1,0 +1,9 @@
+# your own todos
+todos.json
+todos.tmp
+todos.bad-*.json
+
+# shortcuts hold paths from one computer
+*.lnk
+
+__pycache__/
